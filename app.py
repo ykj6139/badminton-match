@@ -5,7 +5,6 @@ import io
 
 st.set_page_config(page_title="배드민턴 청백전 자동 편성기", page_icon="🏸", layout="wide")
 
-# 급수 점수 매핑 (낮을수록 고수)
 GRADE_ORDER = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
 
 
@@ -14,19 +13,9 @@ def generate_sample_data():
     data = []
     grades = ["A", "B", "C", "D", "E"]
     for i in range(1, 25):
-        data.append({
-            "이름": f"남선수{i}",
-            "성별": "남",
-            "급수": grades[(i - 1) % len(grades)],
-            "팀고정": "자동"
-        })
+        data.append({"이름": f"남선수{i}", "성별": "남", "급수": grades[(i - 1) % 5], "팀고정": "자동"})
     for i in range(1, 17):
-        data.append({
-            "이름": f"여선수{i}",
-            "성별": "여",
-            "급수": grades[(i - 1) % len(grades)],
-            "팀고정": "자동"
-        })
+        data.append({"이름": f"여선수{i}", "성별": "여", "급수": grades[(i - 1) % 5], "팀고정": "자동"})
     return pd.DataFrame(data)
 
 
@@ -35,17 +24,20 @@ def balance_teams(df):
     df = df.copy()
     df["급수점수"] = df["급수"].map(GRADE_ORDER).fillna(3)
 
-    # 팀고정 인원 먼저 분리
     fixed = df[df["팀고정"].isin(["청팀", "백팀"])].copy()
     fixed["팀"] = fixed["팀고정"]
 
     auto = df[~df["팀고정"].isin(["청팀", "백팀"])].copy()
     assigned_rows = []
 
-    blue_count = {"남": len(fixed[(fixed["팀"] == "청팀") & (fixed["성별"] == "남")]),
-                  "여": len(fixed[(fixed["팀"] == "청팀") & (fixed["성별"] == "여")])}
-    white_count = {"남": len(fixed[(fixed["팀"] == "백팀") & (fixed["성별"] == "남")]),
-                   "여": len(fixed[(fixed["팀"] == "백팀") & (fixed["성별"] == "여")])}
+    blue_count = {
+        "남": len(fixed[(fixed["팀"] == "청팀") & (fixed["성별"] == "남")]),
+        "여": len(fixed[(fixed["팀"] == "청팀") & (fixed["성별"] == "여")]),
+    }
+    white_count = {
+        "남": len(fixed[(fixed["팀"] == "백팀") & (fixed["성별"] == "남")]),
+        "여": len(fixed[(fixed["팀"] == "백팀") & (fixed["성별"] == "여")]),
+    }
 
     for gender in ["남", "여"]:
         g_df = auto[auto["성별"] == gender].sort_values("급수점수").sample(frac=1, random_state=random.randint(1, 9999))
@@ -65,39 +57,74 @@ def balance_teams(df):
     return result.sort_values(["팀", "성별", "급수", "이름"]).reset_index(drop=True)
 
 
-def make_pairs(players, needed_matches, size=2):
-    """중복을 최소화하며 팀 내 조합 생성"""
-    pairs = []
-    if len(players) < size:
-        return pairs
-    used_counts = {p: 0 for p in players}
-    for _ in range(needed_matches):
-        sorted_p = sorted(players, key=lambda x: (used_counts[x], random.random()))
-        chosen = sorted_p[:size]
-        for p in chosen:
-            used_counts[p] += 1
-        pairs.append(", ".join(chosen))
-    return pairs
+def pair_key(a, b):
+    return tuple(sorted([a, b]))
 
 
-def make_mixed_pairs(males, females, needed_matches):
-    """혼복 조합(남1+여1) 생성"""
-    pairs = []
-    if not males or not females:
-        return pairs
-    m_cnt = {m: 0 for m in males}
-    f_cnt = {f: 0 for f in females}
-    for _ in range(needed_matches):
-        m = sorted(males, key=lambda x: (m_cnt[x], random.random()))[0]
-        f = sorted(females, key=lambda x: (f_cnt[x], random.random()))[0]
-        m_cnt[m] += 1
-        f_cnt[f] += 1
-        pairs.append(f"{m}, {f}")
-    return pairs
+def pick_best_team_and_match(
+    b_pool, w_pool, size, total_games, event_games,
+    partner_hist, opponent_hist, mixed_b=None, mixed_w=None, trials=300
+):
+    """
+    출전 횟수 균등(최소 출전 우선) + 파트너 중복 최소화 + 상대 중복 최소화 조합 탐색
+    """
+    best_score = float("inf")
+    best_b, best_w = None, None
+
+    def sample_team(pool, k, mixed_info):
+        if mixed_info is not None:
+            males, females = mixed_info
+            if not males or not females:
+                return None
+            # 최소 출전 횟수 기반 가중 선택 (동률 시 랜덤)
+            m_min = min(total_games[p] for p in males)
+            f_min = min(total_games[p] for p in females)
+            m_cands = [p for p in males if total_games[p] <= m_min + 1]
+            f_cands = [p for p in females if total_games[p] <= f_min + 1]
+            return [random.choice(m_cands), random.choice(f_cands)]
+        else:
+            if len(pool) < k:
+                return None
+            # 출전 횟수가 적은 선수들을 우선 후보군에 배치
+            sorted_p = sorted(pool, key=lambda p: (total_games[p], event_games[p], random.random()))
+            # 상위 후보군(필요 인원 + 여유)에서 랜덤 추출해 다양한 조합 탐색
+            window = min(len(sorted_p), k + 4)
+            return random.sample(sorted_p[:window], k)
+
+    for _ in range(trials):
+        tb = sample_team(b_pool, size, mixed_b)
+        tw = sample_team(w_pool, size, mixed_w)
+        if tb is None or tw is None:
+            return None, None
+
+        players = tb + tw
+        # 1) 출전 횟수 편차 페널티 (가장 강력한 가중치)
+        game_cost = sum(total_games[p] * 100 + event_games[p] * 40 for p in players)
+
+        # 2) 같은 팀 파트너 중복 페널티
+        partner_cost = 0
+        for team in (tb, tw):
+            for i in range(len(team)):
+                for j in range(i + 1, len(team)):
+                    partner_cost += partner_hist.get(pair_key(team[i], team[j]), 0) * 500
+
+        # 3) 상대 팀 대진 중복 페널티
+        opponent_cost = 0
+        for pb in tb:
+            for pw in tw:
+                opponent_cost += opponent_hist.get(pair_key(pb, pw), 0) * 300
+
+        score = game_cost + partner_cost + opponent_cost + random.uniform(0, 1)
+        if score < best_score:
+            best_score = score
+            best_b, best_w = tb, tw
+
+    return best_b, best_w
 
 
 def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
-    """종목별 청백전 대진표 생성"""
+    """출전 횟수 균등 & 파트너·상대 중복 최소화 청백전 대진표 생성"""
+    all_names = roster_df["이름"].tolist()
     b_m = roster_df[(roster_df["팀"] == "청팀") & (roster_df["성별"] == "남")]["이름"].tolist()
     b_f = roster_df[(roster_df["팀"] == "청팀") & (roster_df["성별"] == "여")]["이름"].tolist()
     w_m = roster_df[(roster_df["팀"] == "백팀") & (roster_df["성별"] == "남")]["이름"].tolist()
@@ -106,33 +133,44 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
     b_all = b_m + b_f
     w_all = w_m + w_f
 
+    total_games = {n: 0 for n in all_names}
+    partner_hist = {}
+    opponent_hist = {}
+
     matches = []
+    event_specs = [
+        ("남복", num_md, 2, b_m, w_m, None, None),
+        ("여복", num_wd, 2, b_f, w_f, None, None),
+        ("혼복", num_xd, 2, b_all, w_all, (b_m, b_f), (w_m, w_f)),
+        ("3인게임", num_3p, 3, b_all, w_all, None, None),
+    ]
 
-    # 1. 남복
-    b_md = make_pairs(b_m, num_md, 2)
-    w_md = make_pairs(w_m, num_md, 2)
-    for b, w in zip(b_md, w_md):
-        matches.append({"종목": "남복", "청팀": b, "백팀": w})
+    for ev_name, count, size, b_pool, w_pool, mixed_b, mixed_w in event_specs:
+        event_games = {n: 0 for n in all_names}
+        for _ in range(count):
+            tb, tw = pick_best_team_and_match(
+                b_pool, w_pool, size, total_games, event_games,
+                partner_hist, opponent_hist, mixed_b=mixed_b, mixed_w=mixed_w
+            )
+            if tb is None or tw is None:
+                continue
 
-    # 2. 여복
-    b_wd = make_pairs(b_f, num_wd, 2)
-    w_wd = make_pairs(w_f, num_wd, 2)
-    for b, w in zip(b_wd, w_wd):
-        matches.append({"종목": "여복", "청팀": b, "백팀": w})
+            # 기록 업데이트
+            for p in tb + tw:
+                total_games[p] += 1
+                event_games[p] += 1
+            for team in (tb, tw):
+                for i in range(len(team)):
+                    for j in range(i + 1, len(team)):
+                        k = pair_key(team[i], team[j])
+                        partner_hist[k] = partner_hist.get(k, 0) + 1
+            for pb in tb:
+                for pw in tw:
+                    k = pair_key(pb, pw)
+                    opponent_hist[k] = opponent_hist.get(k, 0) + 1
 
-    # 3. 혼복
-    b_xd = make_mixed_pairs(b_m, b_f, num_xd)
-    w_xd = make_mixed_pairs(w_m, w_f, num_xd)
-    for b, w in zip(b_xd, w_xd):
-        matches.append({"종목": "혼복", "청팀": b, "백팀": w})
+            matches.append({"종목": ev_name, "청팀": ", ".join(tb), "백팀": ", ".join(tw)})
 
-    # 4. 3인 게임 (남녀 혼합 자유 3인)
-    b_3p = make_pairs(b_all, num_3p, 3)
-    w_3p = make_pairs(w_all, num_3p, 3)
-    for b, w in zip(b_3p, w_3p):
-        matches.append({"종목": "3인게임", "청팀": b, "백팀": w})
-
-    # 라운드 및 코트 배정
     rows = []
     for idx, m in enumerate(matches):
         rows.append({
@@ -144,43 +182,55 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
             "청팀점수": 0,
             "백팀점수": 0,
             "백팀": m["백팀"],
-            "승리팀": "대기"
+            "승리팀": "대기",
         })
-    return pd.DataFrame(rows)
+
+    # 개인별 출전 통계 계산
+    stat_rows = []
+    for _, r in roster_df.iterrows():
+        n = r["이름"]
+        stat_rows.append({"이름": n, "팀": r["팀"], "성별": r["성별"], "급수": r["급수"], "총출전횟수": total_games.get(n, 0)})
+    stats_df = pd.DataFrame(stat_rows).sort_values(["총출전횟수", "팀", "이름"], ascending=[False, True, True]).reset_index(drop=True)
+
+    # 중복 발생 요약
+    dup_partners = sum(v - 1 for v in partner_hist.values() if v > 1)
+    dup_opponents = sum(v - 1 for v in opponent_hist.values() if v > 1)
+
+    return pd.DataFrame(rows), stats_df, dup_partners, dup_opponents
 
 
-def to_excel_bytes(roster_df, match_df):
+def to_excel_bytes(roster_df, match_df, stats_df=None):
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         roster_df.to_excel(writer, index=False, sheet_name="청백팀명단")
         match_df.to_excel(writer, index=False, sheet_name="대진표및결과")
+        if stats_df is not None and not stats_df.empty:
+            stats_df.to_excel(writer, index=False, sheet_name="개인별출전통계")
     return output.getvalue()
 
 
-# 세션 상태 초기화
 if "roster" not in st.session_state:
     st.session_state.roster = balance_teams(generate_sample_data())
 if "matches" not in st.session_state:
     st.session_state.matches = pd.DataFrame()
+if "stats" not in st.session_state:
+    st.session_state.stats = pd.DataFrame()
+if "dup_info" not in st.session_state:
+    st.session_state.dup_info = (0, 0)
 
 st.title("🏸 배드민턴 청백전 대진표 자동 편성기")
-st.caption("남복 · 여복 · 혼복 · 3인 게임 자동 편성 및 실시간 승패 집계")
+st.caption("균등 출전 횟수 보장 · 파트너 및 상대 중복 최소화 알고리즘 적용")
 
 tab1, tab2, tab3 = st.tabs(["1️⃣ 명단 관리 & 팀 편성", "2️⃣ 대진표 자동 생성", "3️⃣ 실시간 점수판 & 결과"])
 
-# ---------------- TAB 1 ----------------
 with tab1:
     col1, col2 = st.columns([1, 2])
     with col1:
         st.subheader("명단 업로드")
         uploaded = st.file_uploader("엑셀(.xlsx) 또는 CSV 업로드", type=["xlsx", "csv"])
         if uploaded is not None:
-            if uploaded.name.endswith(".csv"):
-                df_in = pd.read_csv(uploaded)
-            else:
-                df_in = pd.read_excel(uploaded)
-            required_cols = {"이름", "성별", "급수"}
-            if required_cols.issubset(df_in.columns):
+            df_in = pd.read_csv(uploaded) if uploaded.name.endswith(".csv") else pd.read_excel(uploaded)
+            if {"이름", "성별", "급수"}.issubset(df_in.columns):
                 if "팀고정" not in df_in.columns:
                     df_in["팀고정"] = "자동"
                 st.session_state.roster = balance_teams(df_in)
@@ -188,14 +238,13 @@ with tab1:
             else:
                 st.error("필수 컬럼(이름, 성별, 급수)이 없습니다.")
 
-        # 템플릿 다운로드
         sample_buf = io.BytesIO()
         generate_sample_data().to_excel(sample_buf, index=False, engine="openpyxl")
         st.download_button(
             "📥 엑셀 양식(샘플 40명) 다운로드",
             data=sample_buf.getvalue(),
             file_name="청백전_명단양식.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
         if st.button("🔄 청백팀 다시 자동 밸런스 배분", use_container_width=True, type="primary"):
@@ -213,36 +262,46 @@ with tab1:
                 "급수": st.column_config.SelectboxColumn(options=["A", "B", "C", "D", "E"]),
                 "팀고정": st.column_config.SelectboxColumn(options=["자동", "청팀", "백팀"]),
                 "팀": st.column_config.SelectboxColumn(options=["청팀", "백팀"]),
-            }
+            },
         )
         st.session_state.roster = edited_roster
-
-        b_cnt = len(edited_roster[edited_roster["팀"] == "청팀"])
-        w_cnt = len(edited_roster[edited_roster["팀"] == "백팀"])
         c1, c2 = st.columns(2)
-        c1.metric("🔵 청팀 인원", f"{b_cnt}명")
-        c2.metric("⚪ 백팀 인원", f"{w_cnt}명")
+        c1.metric("🔵 청팀 인원", f"{(edited_roster['팀'] == '청팀').sum()}명")
+        c2.metric("⚪ 백팀 인원", f"{(edited_roster['팀'] == '백팀').sum()}명")
 
-# ---------------- TAB 2 ----------------
 with tab2:
     st.subheader("종목별 경기 수 및 코트 설정")
     c1, c2, c3, c4, c5 = st.columns(5)
-    num_md = c1.number_input("남복 경기 수", min_value=0, max_value=30, value=6)
-    num_wd = c2.number_input("여복 경기 수", min_value=0, max_value=30, value=4)
-    num_xd = c3.number_input("혼복 경기 수", min_value=0, max_value=30, value=6)
-    num_3p = c4.number_input("3인 게임 수", min_value=0, max_value=20, value=2)
+    num_md = c1.number_input("남복 경기 수", min_value=0, max_value=40, value=6)
+    num_wd = c2.number_input("여복 경기 수", min_value=0, max_value=40, value=4)
+    num_xd = c3.number_input("혼복 경기 수", min_value=0, max_value=40, value=6)
+    num_3p = c4.number_input("3인 게임 수", min_value=0, max_value=30, value=4)
     num_courts = c5.number_input("사용 코트 수", min_value=1, max_value=12, value=4)
 
-    if st.button("⚡ 대진표 자동 생성하기", type="primary", use_container_width=True):
-        st.session_state.matches = create_matches(
+    if st.button("⚡ 균등 출전 & 비중복 대진표 생성", type="primary", use_container_width=True):
+        m_df, s_df, dup_p, dup_o = create_matches(
             st.session_state.roster, num_md, num_wd, num_xd, num_3p, num_courts
         )
-        st.success(f"총 {len(st.session_state.matches)}경기 대진표가 생성되었습니다!")
+        st.session_state.matches = m_df
+        st.session_state.stats = s_df
+        st.session_state.dup_info = (dup_p, dup_o)
+        st.success(f"총 {len(m_df)}경기 대진표가 생성되었습니다!")
 
     if not st.session_state.matches.empty:
+        dup_p, dup_o = st.session_state.dup_info
+        s_df = st.session_state.stats
+        min_g, max_g = int(s_df["총출전횟수"].min()), int(s_df["총출전횟수"].max())
+
+        k1, k2, k3 = st.columns(3)
+        k1.metric("개인별 출전 횟수 범위", f"{min_g} ~ {max_g}회")
+        k2.metric("동일 파트너 중복 횟수", f"{dup_p}회")
+        k3.metric("동일 상대 중복 횟수", f"{dup_o}회")
+
         st.dataframe(st.session_state.matches, use_container_width=True, hide_index=True)
 
-# ---------------- TAB 3 ----------------
+        with st.expander("👥 개인별 총 출전 횟수 확인하기", expanded=False):
+            st.dataframe(s_df, use_container_width=True, hide_index=True)
+
 with tab3:
     if st.session_state.matches.empty:
         st.info("먼저 [2️⃣ 대진표 자동 생성] 탭에서 대진표를 생성해 주세요.")
@@ -256,10 +315,9 @@ with tab3:
             column_config={
                 "청팀점수": st.column_config.NumberColumn(min_value=0, max_value=50, step=1),
                 "백팀점수": st.column_config.NumberColumn(min_value=0, max_value=50, step=1),
-            }
+            },
         )
 
-        # 승패 자동 계산
         def get_winner(row):
             if row["청팀점수"] == 0 and row["백팀점수"] == 0:
                 return "대기"
@@ -288,12 +346,11 @@ with tab3:
         else:
             m3.warning("⚖️ 현재 상태: **동점**")
 
-        # 최종 결과 엑셀 다운로드
-        excel_data = to_excel_bytes(st.session_state.roster, edited_matches)
+        excel_data = to_excel_bytes(st.session_state.roster, edited_matches, st.session_state.stats)
         st.download_button(
-            "📥 최종 명단 및 경기 결과 엑셀 다운로드",
+            "📥 최종 명단·경기 결과·출전 통계 엑셀 다운로드",
             data=excel_data,
             file_name="청백전_최종결과.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
+            use_container_width=True,
         )
