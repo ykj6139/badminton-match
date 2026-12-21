@@ -5,6 +5,7 @@ import io
 
 st.set_page_config(page_title="배드민턴 청백전 자동 편성기", page_icon="🏸", layout="wide")
 
+# 급수 점수 매핑 (낮을수록 고수: A=1, B=2, C=3, D=4, E=5)
 GRADE_ORDER = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
 
 
@@ -63,10 +64,11 @@ def pair_key(a, b):
 
 def pick_best_team_and_match(
     b_pool, w_pool, size, total_games, event_games,
-    partner_hist, opponent_hist, mixed_b=None, mixed_w=None, trials=300
+    partner_hist, opponent_hist, grade_map,
+    mixed_b=None, mixed_w=None, trials=500, same_level_only=False
 ):
     """
-    출전 횟수 균등(최소 출전 우선) + 파트너 중복 최소화 + 상대 중복 최소화 조합 탐색
+    출전 횟수 균등 + 파트너/상대 중복 최소화 + 급수 밸런스 매칭
     """
     best_score = float("inf")
     best_b, best_w = None, None
@@ -76,7 +78,6 @@ def pick_best_team_and_match(
             males, females = mixed_info
             if not males or not females:
                 return None
-            # 최소 출전 횟수 기반 가중 선택 (동률 시 랜덤)
             m_min = min(total_games[p] for p in males)
             f_min = min(total_games[p] for p in females)
             m_cands = [p for p in males if total_games[p] <= m_min + 1]
@@ -85,10 +86,8 @@ def pick_best_team_and_match(
         else:
             if len(pool) < k:
                 return None
-            # 출전 횟수가 적은 선수들을 우선 후보군에 배치
             sorted_p = sorted(pool, key=lambda p: (total_games[p], event_games[p], random.random()))
-            # 상위 후보군(필요 인원 + 여유)에서 랜덤 추출해 다양한 조합 탐색
-            window = min(len(sorted_p), k + 4)
+            window = min(len(sorted_p), k + 6)
             return random.sample(sorted_p[:window], k)
 
     for _ in range(trials):
@@ -98,23 +97,36 @@ def pick_best_team_and_match(
             return None, None
 
         players = tb + tw
-        # 1) 출전 횟수 편차 페널티 (가장 강력한 가중치)
-        game_cost = sum(total_games[p] * 100 + event_games[p] * 40 for p in players)
 
-        # 2) 같은 팀 파트너 중복 페널티
+        # 1) 출전 횟수 편차 페널티
+        game_cost = sum(total_games[p] * 120 + event_games[p] * 40 for p in players)
+
+        # 2) 파트너 중복 페널티
         partner_cost = 0
         for team in (tb, tw):
             for i in range(len(team)):
                 for j in range(i + 1, len(team)):
                     partner_cost += partner_hist.get(pair_key(team[i], team[j]), 0) * 500
 
-        # 3) 상대 팀 대진 중복 페널티
+        # 3) 상대 중복 페널티
         opponent_cost = 0
         for pb in tb:
             for pw in tw:
                 opponent_cost += opponent_hist.get(pair_key(pb, pw), 0) * 300
 
-        score = game_cost + partner_cost + opponent_cost + random.uniform(0, 1)
+        # 4) 급수 밸런스 페널티 (청팀 vs 백팀 급수 점수 합산 차이)
+        b_grade_sum = sum(grade_map[p] for p in tb)
+        w_grade_sum = sum(grade_map[p] for p in tw)
+        grade_diff = abs(b_grade_sum - w_grade_sum)
+        grade_cost = grade_diff * 450
+
+        # 옵션: 같은 팀 내에서도 급수 차이가 너무 크지 않게 유도 (예: A조와 E조 조합 지양)
+        if same_level_only:
+            b_spread = max(grade_map[p] for p in tb) - min(grade_map[p] for p in tb)
+            w_spread = max(grade_map[p] for p in tw) - min(grade_map[p] for p in tw)
+            grade_cost += (b_spread + w_spread) * 250
+
+        score = game_cost + partner_cost + opponent_cost + grade_cost + random.uniform(0, 1)
         if score < best_score:
             best_score = score
             best_b, best_w = tb, tw
@@ -122,9 +134,15 @@ def pick_best_team_and_match(
     return best_b, best_w
 
 
-def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
-    """출전 횟수 균등 & 파트너·상대 중복 최소화 청백전 대진표 생성"""
+def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts, same_level_only=False):
     all_names = roster_df["이름"].tolist()
+    grade_map = {
+        r["이름"]: GRADE_ORDER.get(r["급수"], 3) for _, r in roster_df.iterrows()
+    }
+    grade_label_map = {
+        r["이름"]: r["급수"] for _, r in roster_df.iterrows()
+    }
+
     b_m = roster_df[(roster_df["팀"] == "청팀") & (roster_df["성별"] == "남")]["이름"].tolist()
     b_f = roster_df[(roster_df["팀"] == "청팀") & (roster_df["성별"] == "여")]["이름"].tolist()
     w_m = roster_df[(roster_df["팀"] == "백팀") & (roster_df["성별"] == "남")]["이름"].tolist()
@@ -150,12 +168,13 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
         for _ in range(count):
             tb, tw = pick_best_team_and_match(
                 b_pool, w_pool, size, total_games, event_games,
-                partner_hist, opponent_hist, mixed_b=mixed_b, mixed_w=mixed_w
+                partner_hist, opponent_hist, grade_map,
+                mixed_b=mixed_b, mixed_w=mixed_w,
+                same_level_only=same_level_only
             )
             if tb is None or tw is None:
                 continue
 
-            # 기록 업데이트
             for p in tb + tw:
                 total_games[p] += 1
                 event_games[p] += 1
@@ -169,7 +188,19 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
                     k = pair_key(pb, pw)
                     opponent_hist[k] = opponent_hist.get(k, 0) + 1
 
-            matches.append({"종목": ev_name, "청팀": ", ".join(tb), "백팀": ", ".join(tw)})
+            b_str = ", ".join([f"{p}({grade_label_map[p]})" for p in tb])
+            w_str = ", ".join([f"{p}({grade_label_map[p]})" for p in tw])
+            b_avg = round(sum(grade_map[p] for p in tb) / len(tb), 1)
+            w_avg = round(sum(grade_map[p] for p in tw) / len(tw), 1)
+
+            matches.append({
+                "종목": ev_name,
+                "청팀": b_str,
+                "청팀급수차": abs(b_avg - w_avg),
+                "백팀": w_str,
+                "청팀평균": b_avg,
+                "백팀평균": w_avg
+            })
 
     rows = []
     for idx, m in enumerate(matches):
@@ -182,17 +213,16 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts):
             "청팀점수": 0,
             "백팀점수": 0,
             "백팀": m["백팀"],
+            "평균급수(청:백)": f"{m['청팀평균']} : {m['백팀평균']}",
             "승리팀": "대기",
         })
 
-    # 개인별 출전 통계 계산
     stat_rows = []
     for _, r in roster_df.iterrows():
         n = r["이름"]
         stat_rows.append({"이름": n, "팀": r["팀"], "성별": r["성별"], "급수": r["급수"], "총출전횟수": total_games.get(n, 0)})
     stats_df = pd.DataFrame(stat_rows).sort_values(["총출전횟수", "팀", "이름"], ascending=[False, True, True]).reset_index(drop=True)
 
-    # 중복 발생 요약
     dup_partners = sum(v - 1 for v in partner_hist.values() if v > 1)
     dup_opponents = sum(v - 1 for v in opponent_hist.values() if v > 1)
 
@@ -219,7 +249,7 @@ if "dup_info" not in st.session_state:
     st.session_state.dup_info = (0, 0)
 
 st.title("🏸 배드민턴 청백전 대진표 자동 편성기")
-st.caption("균등 출전 횟수 보장 · 파트너 및 상대 중복 최소화 알고리즘 적용")
+st.caption("급수 밸런스 매칭 · 균등 출전 횟수 보장 · 파트너 및 상대 중복 최소화")
 
 tab1, tab2, tab3 = st.tabs(["1️⃣ 명단 관리 & 팀 편성", "2️⃣ 대진표 자동 생성", "3️⃣ 실시간 점수판 & 결과"])
 
@@ -278,9 +308,15 @@ with tab2:
     num_3p = c4.number_input("3인 게임 수", min_value=0, max_value=30, value=4)
     num_courts = c5.number_input("사용 코트 수", min_value=1, max_value=12, value=4)
 
-    if st.button("⚡ 균등 출전 & 비중복 대진표 생성", type="primary", use_container_width=True):
+    same_level_only = st.checkbox(
+        "같은 팀 내에서도 비슷한 급수끼리 우선 짝짓기 (예: A조+E조 혼합 방지)",
+        value=True
+    )
+
+    if st.button("⚡ 급수 균형 & 비중복 대진표 생성", type="primary", use_container_width=True):
         m_df, s_df, dup_p, dup_o = create_matches(
-            st.session_state.roster, num_md, num_wd, num_xd, num_3p, num_courts
+            st.session_state.roster, num_md, num_wd, num_xd, num_3p, num_courts,
+            same_level_only=same_level_only
         )
         st.session_state.matches = m_df
         st.session_state.stats = s_df
@@ -311,7 +347,7 @@ with tab3:
             st.session_state.matches.drop(columns=["승리팀"]),
             use_container_width=True,
             hide_index=True,
-            disabled=["번호", "라운드", "코트", "종목", "청팀", "백팀"],
+            disabled=["번호", "라운드", "코트", "종목", "청팀", "백팀", "평균급수(청:백)"],
             column_config={
                 "청팀점수": st.column_config.NumberColumn(min_value=0, max_value=50, step=1),
                 "백팀점수": st.column_config.NumberColumn(min_value=0, max_value=50, step=1),
