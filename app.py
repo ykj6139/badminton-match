@@ -63,11 +63,12 @@ def pair_key(a, b):
 
 
 def pick_best_team_and_match(
-    b_pool, w_pool, size, total_games, event_games,
+    b_pool, w_pool, size, category_games, event_games,
     partner_hist, opponent_hist, grade_map,
     mixed_b=None, mixed_w=None, trials=500, same_level_only=False
 ):
     """
+    category_games: 복식(남·여·혼 합산) 또는 3인게임 별도 카운터
     출전 횟수 균등 + 파트너/상대 중복 최소화 + 급수 밸런스 매칭
     """
     best_score = float("inf")
@@ -78,15 +79,15 @@ def pick_best_team_and_match(
             males, females = mixed_info
             if not males or not females:
                 return None
-            m_min = min(total_games[p] for p in males)
-            f_min = min(total_games[p] for p in females)
-            m_cands = [p for p in males if total_games[p] <= m_min + 1]
-            f_cands = [p for p in females if total_games[p] <= f_min + 1]
+            m_min = min(category_games[p] for p in males)
+            f_min = min(category_games[p] for p in females)
+            m_cands = [p for p in males if category_games[p] <= m_min + 1]
+            f_cands = [p for p in females if category_games[p] <= f_min + 1]
             return [random.choice(m_cands), random.choice(f_cands)]
         else:
             if len(pool) < k:
                 return None
-            sorted_p = sorted(pool, key=lambda p: (total_games[p], event_games[p], random.random()))
+            sorted_p = sorted(pool, key=lambda p: (category_games[p], event_games[p], random.random()))
             window = min(len(sorted_p), k + 6)
             return random.sample(sorted_p[:window], k)
 
@@ -98,8 +99,8 @@ def pick_best_team_and_match(
 
         players = tb + tw
 
-        # 1) 출전 횟수 편차 페널티
-        game_cost = sum(total_games[p] * 120 + event_games[p] * 40 for p in players)
+        # 1) 해당 부문(복식 합산 / 3인 별도) 출전 횟수 편차 페널티
+        game_cost = sum(category_games[p] * 1000 + event_games[p] * 80 for p in players)
 
         # 2) 파트너 중복 페널티
         partner_cost = 0
@@ -120,7 +121,6 @@ def pick_best_team_and_match(
         grade_diff = abs(b_grade_sum - w_grade_sum)
         grade_cost = grade_diff * 450
 
-        # 옵션: 같은 팀 내에서도 급수 차이가 너무 크지 않게 유도 (예: A조와 E조 조합 지양)
         if same_level_only:
             b_spread = max(grade_map[p] for p in tb) - min(grade_map[p] for p in tb)
             w_spread = max(grade_map[p] for p in tw) - min(grade_map[p] for p in tw)
@@ -151,23 +151,25 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts, same_l
     b_all = b_m + b_f
     w_all = w_m + w_f
 
-    total_games = {n: 0 for n in all_names}
+    # 복식(남복+여복+혼복)과 3인 게임 출전 횟수 분리 집계
+    doubles_games = {n: 0 for n in all_names}
+    triples_games = {n: 0 for n in all_names}
     partner_hist = {}
     opponent_hist = {}
 
     matches = []
     event_specs = [
-        ("남복", num_md, 2, b_m, w_m, None, None),
-        ("여복", num_wd, 2, b_f, w_f, None, None),
-        ("혼복", num_xd, 2, b_all, w_all, (b_m, b_f), (w_m, w_f)),
-        ("3인게임", num_3p, 3, b_all, w_all, None, None),
+        ("남복", num_md, 2, b_m, w_m, None, None, doubles_games),
+        ("여복", num_wd, 2, b_f, w_f, None, None, doubles_games),
+        ("혼복", num_xd, 2, b_all, w_all, (b_m, b_f), (w_m, w_f), doubles_games),
+        ("3인게임", num_3p, 3, b_all, w_all, None, None, triples_games),
     ]
 
-    for ev_name, count, size, b_pool, w_pool, mixed_b, mixed_w in event_specs:
+    for ev_name, count, size, b_pool, w_pool, mixed_b, mixed_w, category_counter in event_specs:
         event_games = {n: 0 for n in all_names}
         for _ in range(count):
             tb, tw = pick_best_team_and_match(
-                b_pool, w_pool, size, total_games, event_games,
+                b_pool, w_pool, size, category_counter, event_games,
                 partner_hist, opponent_hist, grade_map,
                 mixed_b=mixed_b, mixed_w=mixed_w,
                 same_level_only=same_level_only
@@ -176,7 +178,7 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts, same_l
                 continue
 
             for p in tb + tw:
-                total_games[p] += 1
+                category_counter[p] += 1
                 event_games[p] += 1
             for team in (tb, tw):
                 for i in range(len(team)):
@@ -196,7 +198,6 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts, same_l
             matches.append({
                 "종목": ev_name,
                 "청팀": b_str,
-                "청팀급수차": abs(b_avg - w_avg),
                 "백팀": w_str,
                 "청팀평균": b_avg,
                 "백팀평균": w_avg
@@ -220,8 +221,20 @@ def create_matches(roster_df, num_md, num_wd, num_xd, num_3p, num_courts, same_l
     stat_rows = []
     for _, r in roster_df.iterrows():
         n = r["이름"]
-        stat_rows.append({"이름": n, "팀": r["팀"], "성별": r["성별"], "급수": r["급수"], "총출전횟수": total_games.get(n, 0)})
-    stats_df = pd.DataFrame(stat_rows).sort_values(["총출전횟수", "팀", "이름"], ascending=[False, True, True]).reset_index(drop=True)
+        d_cnt = doubles_games.get(n, 0)
+        t_cnt = triples_games.get(n, 0)
+        stat_rows.append({
+            "이름": n,
+            "팀": r["팀"],
+            "성별": r["성별"],
+            "급수": r["급수"],
+            "복식(남·여·혼)": d_cnt,
+            "3인게임": t_cnt,
+            "총출전횟수": d_cnt + t_cnt,
+        })
+    stats_df = pd.DataFrame(stat_rows).sort_values(
+        ["복식(남·여·혼)", "3인게임", "팀", "이름"], ascending=[False, False, True, True]
+    ).reset_index(drop=True)
 
     dup_partners = sum(v - 1 for v in partner_hist.values() if v > 1)
     dup_opponents = sum(v - 1 for v in opponent_hist.values() if v > 1)
@@ -249,7 +262,7 @@ if "dup_info" not in st.session_state:
     st.session_state.dup_info = (0, 0)
 
 st.title("🏸 배드민턴 청백전 대진표 자동 편성기")
-st.caption("급수 밸런스 매칭 · 균등 출전 횟수 보장 · 파트너 및 상대 중복 최소화")
+st.caption("복식(남·여·혼) & 3인게임 별도 균등 출전 · 급수 밸런스 · 파트너/상대 중복 최소화")
 
 tab1, tab2, tab3 = st.tabs(["1️⃣ 명단 관리 & 팀 편성", "2️⃣ 대진표 자동 생성", "3️⃣ 실시간 점수판 & 결과"])
 
@@ -313,7 +326,7 @@ with tab2:
         value=True
     )
 
-    if st.button("⚡ 급수 균형 & 비중복 대진표 생성", type="primary", use_container_width=True):
+    if st.button("⚡ 복식·3인 분리 균등 대진표 생성", type="primary", use_container_width=True):
         m_df, s_df, dup_p, dup_o = create_matches(
             st.session_state.roster, num_md, num_wd, num_xd, num_3p, num_courts,
             same_level_only=same_level_only
@@ -326,16 +339,18 @@ with tab2:
     if not st.session_state.matches.empty:
         dup_p, dup_o = st.session_state.dup_info
         s_df = st.session_state.stats
-        min_g, max_g = int(s_df["총출전횟수"].min()), int(s_df["총출전횟수"].max())
+        d_min, d_max = int(s_df["복식(남·여·혼)"].min()), int(s_df["복식(남·여·혼)"].max())
+        t_min, t_max = int(s_df["3인게임"].min()), int(s_df["3인게임"].max())
 
-        k1, k2, k3 = st.columns(3)
-        k1.metric("개인별 출전 횟수 범위", f"{min_g} ~ {max_g}회")
-        k2.metric("동일 파트너 중복 횟수", f"{dup_p}회")
-        k3.metric("동일 상대 중복 횟수", f"{dup_o}회")
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("복식(남·여·혼) 출전 범위", f"{d_min} ~ {d_max}회")
+        k2.metric("3인게임 출전 범위", f"{t_min} ~ {t_max}회")
+        k3.metric("동일 파트너 중복", f"{dup_p}회")
+        k4.metric("동일 상대 중복", f"{dup_o}회")
 
         st.dataframe(st.session_state.matches, use_container_width=True, hide_index=True)
 
-        with st.expander("👥 개인별 총 출전 횟수 확인하기", expanded=False):
+        with st.expander("👥 개인별 출전 횟수 통계 확인 (복식 / 3인 분리)", expanded=False):
             st.dataframe(s_df, use_container_width=True, hide_index=True)
 
 with tab3:
